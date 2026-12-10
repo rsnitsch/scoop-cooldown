@@ -38,6 +38,19 @@ class PackageAction:
 
 
 @dataclass(slots=True)
+class ExecutionResult:
+    """Represents the actual outcome after attempting an upgrade or downgrade."""
+
+    name: str
+    previous_version: str
+    target_version: str
+    actual_version: str
+    operation: str  # "upgrade", "downgrade"
+    status: str  # "success", "unchanged", "failed"
+    detail: str = ""
+
+
+@dataclass(slots=True)
 class AppCandidate:
     """Pre-parsed metadata for an installed Scoop application."""
 
@@ -223,6 +236,18 @@ def find_installed_metadata_paths(current_dir: Path) -> tuple[Path, Path] | None
     return None
 
 
+def read_installed_version(app_dir: Path) -> str | None:
+    """Read the currently linked version of an installed Scoop app."""
+    metadata_paths = find_installed_metadata_paths(app_dir / "current")
+    if metadata_paths is None:
+        return None
+    try:
+        manifest = json.loads(metadata_paths[1].read_text(encoding="utf-8"))
+        return manifest.get("version")
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def find_manifest_path(bucket_dir: Path, app_name: str) -> Path | None:
     """Locate the manifest JSON file inside a Scoop bucket with its exact on-disk casing."""
     candidates = [
@@ -307,14 +332,31 @@ def find_last_eligible_version(git_bin: str, bucket_dir: Path, manifest_rel: Pat
         return None
 
 
-def print_summary_table(actions: list[PackageAction], dry_run: bool) -> None:
-    """Render a clean summary table of all relevant package actions."""
+def extract_scoop_failure_hint(stdout: str, stderr: str) -> str:
+    """Extract a concise human-readable reason from Scoop's output when an action did not complete."""
+    output_lines = [line.strip() for line in (stdout + "\n" + stderr).splitlines() if line.strip()]
+    hint = next(
+        (
+            line
+            for line in output_lines
+            if any(k in line.lower() for k in ("running", "in use", "error", "warn", "denied", "failed", "cannot"))
+        ),
+        None,
+    )
+    if hint:
+        return hint
+    return "binary likely in use or locked by Windows"
+
+
+def print_plan_table(actions: list[PackageAction], dry_run: bool) -> None:
+    """Render the execution plan table before applying changes."""
     if not actions:
         logger.info("[green]All packages are up to date and satisfy the cooldown.[/green]")
         return
 
+    title = "Scoop Cooldown Plan (Dry-Run)" if dry_run else "Scoop Cooldown Plan"
     table = Table(
-        title="Scoop Cooldown Summary" + (" (Dry-Run)" if dry_run else ""),
+        title=title,
         box=box.SIMPLE_HEAVY,
         header_style="bold cyan",
         show_edge=False,
@@ -341,6 +383,54 @@ def print_summary_table(actions: list[PackageAction], dry_run: bool) -> None:
             action_styles.get(item.action, item.action),
             item.age,
             item.note,
+        )
+
+    console.print()
+    console.print(table)
+    console.print()
+
+
+def print_results_table(results: list[ExecutionResult]) -> None:
+    """Render a summary table of the actual execution outcomes."""
+    if not results:
+        return
+
+    table = Table(
+        title="Scoop Cooldown Results",
+        box=box.SIMPLE_HEAVY,
+        header_style="bold cyan",
+        show_edge=False,
+    )
+    table.add_column("Package", style="bold")
+    table.add_column("Previous", style="dim")
+    table.add_column("Target")
+    table.add_column("Actual")
+    table.add_column("Operation")
+    table.add_column("Status")
+    table.add_column("Details")
+
+    for res in results:
+        if res.status == "success":
+            actual_cell = f"[green]{res.actual_version}[/green]"
+            status_cell = "[bold green]OK[/bold green]"
+            detail_cell = f"[dim]{res.detail}[/dim]" if res.detail else ""
+        elif res.status == "unchanged":
+            actual_cell = f"[bold yellow]{res.actual_version}[/bold yellow]"
+            status_cell = "[bold yellow]UNCHANGED[/bold yellow]"
+            detail_cell = f"[yellow]{res.detail}[/yellow]"
+        else:
+            actual_cell = f"[bold red]{res.actual_version}[/bold red]"
+            status_cell = "[bold red]FAILED[/bold red]"
+            detail_cell = f"[red]{res.detail}[/red]"
+
+        table.add_row(
+            res.name,
+            res.previous_version,
+            res.target_version,
+            actual_cell,
+            res.operation,
+            status_cell,
+            detail_cell,
         )
 
     console.print()
@@ -528,7 +618,9 @@ def main() -> int:
             bucket_commit_maps[bucket_name] = future.result()
 
     # 3. Evaluate each candidate (only invoking per-file git log when actually needed)
-    def evaluate_candidate(app: AppCandidate) -> tuple[PackageAction | None, str | None, tuple[str, str] | None]:
+    def evaluate_candidate(
+        app: AppCandidate,
+    ) -> tuple[PackageAction | None, AppCandidate | None, tuple[AppCandidate, str] | None]:
         commit_map = bucket_commit_maps.get(app.bucket_name)
         if commit_map is None:
             logger.warning(
@@ -590,7 +682,7 @@ def main() -> int:
                                     note="local version available" + extra_note,
                                 ),
                                 None,
-                                (app.name, target_version),
+                                (app, target_version),
                             )
                         return (
                             PackageAction(
@@ -644,7 +736,7 @@ def main() -> int:
                     action="upgrade",
                     age=latest_age,
                 ),
-                app.name,
+                app,
                 None,
             )
 
@@ -660,61 +752,135 @@ def main() -> int:
             None,
         )
 
-    summary_actions: list[PackageAction] = []
-    to_update: list[str] = []
-    to_downgrade: list[tuple[str, str]] = []
+    plan_actions: list[PackageAction] = []
+    to_update: list[AppCandidate] = []
+    to_downgrade: list[tuple[AppCandidate, str]] = []
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for action, update_name, downgrade_pair in pool.map(evaluate_candidate, candidates):
+        for action, update_app, downgrade_pair in pool.map(evaluate_candidate, candidates):
             if action is not None:
-                summary_actions.append(action)
-            if update_name is not None:
-                to_update.append(update_name)
+                plan_actions.append(action)
+            if update_app is not None:
+                to_update.append(update_app)
             if downgrade_pair is not None:
                 to_downgrade.append(downgrade_pair)
 
-    print_summary_table(summary_actions, dry_run=args.dry_run)
+    print_plan_table(plan_actions, dry_run=args.dry_run)
 
     if args.dry_run:
         return 0
 
-    for app_name, target_version in to_downgrade:
-        logger.info("Downgrading [bold]%s[/bold] to %s...", app_name, target_version)
-        res = run_command([scoop_bin, "reset", f"{app_name}@{target_version}"], check=False)
+    execution_results: list[ExecutionResult] = []
+    had_failures = False
+
+    for app, target_version in to_downgrade:
+        logger.info("Downgrading [bold]%s[/bold] to %s...", app.name, target_version)
+        res = run_command([scoop_bin, "reset", f"{app.name}@{target_version}"], check=False)
+        actual_version = read_installed_version(app.app_dir) or app.installed_version
+
         if res.returncode != 0:
-            logger.error("[red]Downgrade failed for '%s':[/red]\n%s", app_name, res.stderr.strip())
-        else:
-            logger.info("[green]Downgraded '%s' to %s.[/green]", app_name, target_version)
-
-    for app_name in to_update:
-        logger.info("Updating [bold]%s[/bold]...", app_name)
-        res = run_command([scoop_bin, "update", app_name], check=False)
-        if res.returncode != 0:
-            logger.error("[red]Failed to update '%s':[/red]\n%s", app_name, res.stderr.strip() or res.stdout.strip())
-            continue
-
-        # Verify that Scoop actually switched current/ to the new version (catches Windows file-in-use locks)
-        post_paths = find_installed_metadata_paths(apps_dir / app_name / "current")
-        post_version = None
-        if post_paths is not None:
-            try:
-                post_version = json.loads(post_paths[1].read_text(encoding="utf-8")).get("version")
-            except (OSError, json.JSONDecodeError):
-                pass
-
-        expected_version = next((a.target_version for a in summary_actions if a.name == app_name), None)
-        if expected_version and post_version != expected_version:
-            logger.warning(
-                "[yellow]Update of '%s' did not complete (still at %s — binary likely in use).[/yellow]",
-                app_name,
-                post_version or "unknown",
+            had_failures = True
+            err_msg = (res.stderr.strip() or res.stdout.strip() or "unknown error").splitlines()[-1]
+            logger.error("[red]Downgrade failed for '%s':[/red]\n%s", app.name, err_msg)
+            execution_results.append(
+                ExecutionResult(
+                    name=app.name,
+                    previous_version=app.installed_version,
+                    target_version=target_version,
+                    actual_version=actual_version,
+                    operation="downgrade",
+                    status="failed",
+                    detail=err_msg,
+                )
             )
-            if res.stdout.strip():
-                logger.debug("Scoop output:\n%s", res.stdout.strip())
+        elif actual_version != target_version:
+            had_failures = True
+            hint = extract_scoop_failure_hint(res.stdout, res.stderr)
+            logger.warning(
+                "[yellow]Downgrade of '%s' did not complete (still at %s): %s[/yellow]",
+                app.name,
+                actual_version,
+                hint,
+            )
+            execution_results.append(
+                ExecutionResult(
+                    name=app.name,
+                    previous_version=app.installed_version,
+                    target_version=target_version,
+                    actual_version=actual_version,
+                    operation="downgrade",
+                    status="unchanged",
+                    detail=hint,
+                )
+            )
         else:
-            logger.info("[green]Updated '%s' successfully.[/green]", app_name)
+            logger.info("[green]Downgraded '%s' to %s.[/green]", app.name, target_version)
+            execution_results.append(
+                ExecutionResult(
+                    name=app.name,
+                    previous_version=app.installed_version,
+                    target_version=target_version,
+                    actual_version=actual_version,
+                    operation="downgrade",
+                    status="success",
+                )
+            )
 
-    return 0
+    for app in to_update:
+        logger.info("Updating [bold]%s[/bold]...", app.name)
+        res = run_command([scoop_bin, "update", app.name], check=False)
+        actual_version = read_installed_version(app.app_dir) or app.installed_version
+
+        if res.returncode != 0:
+            had_failures = True
+            err_msg = (res.stderr.strip() or res.stdout.strip() or "unknown error").splitlines()[-1]
+            logger.error("[red]Failed to update '%s':[/red]\n%s", app.name, err_msg)
+            execution_results.append(
+                ExecutionResult(
+                    name=app.name,
+                    previous_version=app.installed_version,
+                    target_version=app.latest_version,
+                    actual_version=actual_version,
+                    operation="upgrade",
+                    status="failed",
+                    detail=err_msg,
+                )
+            )
+        elif actual_version != app.latest_version:
+            had_failures = True
+            hint = extract_scoop_failure_hint(res.stdout, res.stderr)
+            logger.warning(
+                "[yellow]Update of '%s' did not complete (still at %s): %s[/yellow]",
+                app.name,
+                actual_version,
+                hint,
+            )
+            execution_results.append(
+                ExecutionResult(
+                    name=app.name,
+                    previous_version=app.installed_version,
+                    target_version=app.latest_version,
+                    actual_version=actual_version,
+                    operation="upgrade",
+                    status="unchanged",
+                    detail=hint,
+                )
+            )
+        else:
+            logger.info("[green]Updated '%s' successfully.[/green]", app.name)
+            execution_results.append(
+                ExecutionResult(
+                    name=app.name,
+                    previous_version=app.installed_version,
+                    target_version=app.latest_version,
+                    actual_version=actual_version,
+                    operation="upgrade",
+                    status="success",
+                )
+            )
+
+    print_results_table(execution_results)
+    return 1 if had_failures else 0
 
 
 if __name__ == "__main__":
