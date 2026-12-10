@@ -325,6 +325,7 @@ def print_summary_table(actions: list[PackageAction], dry_run: bool) -> None:
 
     console.print()
     console.print(table)
+    console.print()
 
 
 def main() -> int:
