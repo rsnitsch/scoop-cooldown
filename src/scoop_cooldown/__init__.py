@@ -8,15 +8,32 @@ import shutil
 import subprocess
 import sys
 import typing
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from rich import box
+from rich.console import Console
 from rich.highlighter import ReprHighlighter
 from rich.logging import RichHandler
+from rich.table import Table
 
 logger = logging.getLogger(__name__)
+console = Console()
 
 DURATION_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)([hdw])$", re.IGNORECASE)
+
+
+@dataclass(slots=True)
+class PackageAction:
+    """Represents the evaluated state and planned action for a Scoop package."""
+
+    name: str
+    installed_version: str
+    target_version: str
+    action: str  # "upgrade", "downgrade", "cooldown", "downgrade-available"
+    age: str
+    note: str = ""
 
 
 class CooldownHighlighter(ReprHighlighter):
@@ -37,6 +54,7 @@ def setup_logging(verbose: bool) -> None:
         datefmt="[%X]",
         handlers=[
             RichHandler(
+                console=console,
                 rich_tracebacks=True,
                 markup=True,
                 show_path=verbose,
@@ -122,7 +140,6 @@ def find_manifest_path(bucket_dir: Path, app_name: str) -> Path | None:
     ]
     for path in candidates:
         if path.is_file():
-            # Resolve to get exact filename casing on case-insensitive filesystems (required by git)
             return path.resolve()
     return None
 
@@ -199,6 +216,46 @@ def find_last_eligible_version(git_bin: str, bucket_dir: Path, manifest_rel: Pat
         return None
 
 
+def print_summary_table(actions: list[PackageAction], dry_run: bool) -> None:
+    """Render a clean summary table of all relevant package actions."""
+    if not actions:
+        logger.info("[green]All packages are up to date and satisfy the cooldown.[/green]")
+        return
+
+    table = Table(
+        title="Scoop Cooldown Summary" + (" (Dry-Run)" if dry_run else ""),
+        box=box.SIMPLE_HEAVY,
+        header_style="bold cyan",
+        show_edge=False,
+    )
+    table.add_column("Package", style="bold")
+    table.add_column("Installed", style="yellow")
+    table.add_column("Target", style="green")
+    table.add_column("Action")
+    table.add_column("Age", justify="right")
+    table.add_column("Note", style="dim")
+
+    action_styles = {
+        "upgrade": "[green]upgrade[/green]",
+        "downgrade": "[magenta]downgrade[/magenta]",
+        "downgrade-available": "[yellow]too new (keep)[/yellow]",
+        "cooldown": "[dim]skip (cooldown)[/dim]",
+    }
+
+    for item in actions:
+        table.add_row(
+            item.name,
+            item.installed_version,
+            item.target_version,
+            action_styles.get(item.action, item.action),
+            item.age,
+            item.note,
+        )
+
+    console.print()
+    console.print(table)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="scoop-cooldown",
@@ -270,7 +327,9 @@ def main() -> int:
         cutoff.strftime("%Y-%m-%d %H:%M"),
     )
 
+    summary_actions: list[PackageAction] = []
     to_update: list[str] = []
+    to_downgrade: list[tuple[str, str]] = []
 
     for app_dir in sorted(apps_dir.iterdir()):
         if not app_dir.is_dir() or app_dir.name == "scoop":
@@ -335,39 +394,68 @@ def main() -> int:
         else:
             installed_date = get_version_commit_date(git_bin, bucket_dir, manifest_rel, installed_version)
 
+        installed_too_new = False
         if installed_date and installed_date > cutoff:
-            age_str = format_age(now - installed_date)
-            logger.warning(
-                "[bold yellow]WARNING:[/bold yellow] '%s' (%s) is [bold]newer[/bold] than cooldown (age: %s)!",
-                app_name,
-                installed_version,
-                age_str,
-            )
-            if args.downgrade:
-                target_version = find_last_eligible_version(git_bin, bucket_dir, manifest_rel, cutoff)
-                if not target_version:
-                    logger.warning("  -> No eligible older version found in Git history for '%s'.", app_name)
-                elif (app_dir / target_version).is_dir():
-                    if args.dry_run:
-                        logger.info(
-                            "  -> [cyan][DRY-RUN][/cyan] Would downgrade '%s' to %s via 'scoop reset'.",
-                            app_name,
-                            target_version,
+            target_version = find_last_eligible_version(git_bin, bucket_dir, manifest_rel, cutoff)
+            # Only treat as too new if an older version actually existed before the cutoff
+            if target_version != installed_version:
+                installed_too_new = True
+                installed_age = format_age(now - installed_date)
+                extra_note = ""
+                if installed_version != latest_version:
+                    extra_note = f" (next: {latest_version} in cooldown)"
+
+                if args.downgrade:
+                    if not target_version:
+                        summary_actions.append(
+                            PackageAction(
+                                name=app_name,
+                                installed_version=installed_version,
+                                target_version="-",
+                                action="downgrade-available",
+                                age=installed_age,
+                                note="no older version in git history" + extra_note,
+                            )
+                        )
+                    elif (app_dir / target_version).is_dir():
+                        to_downgrade.append((app_name, target_version))
+                        summary_actions.append(
+                            PackageAction(
+                                name=app_name,
+                                installed_version=installed_version,
+                                target_version=target_version,
+                                action="downgrade",
+                                age=installed_age,
+                                note="local version available" + extra_note,
+                            )
                         )
                     else:
-                        logger.info("  -> Downgrading '%s' to %s...", app_name, target_version)
-                        res = run_command([scoop_bin, "reset", f"{app_name}@{target_version}"], check=False)
-                        if res.returncode != 0:
-                            logger.error("  -> [red]Downgrade failed for '%s':[/red] %s", app_name, res.stderr.strip())
+                        summary_actions.append(
+                            PackageAction(
+                                name=app_name,
+                                installed_version=installed_version,
+                                target_version=target_version,
+                                action="downgrade-available",
+                                age=installed_age,
+                                note="target not installed locally" + extra_note,
+                            )
+                        )
                 else:
-                    logger.warning(
-                        "  -> Eligible version %s is not installed locally (already cleaned up); cannot safely reset.",
-                        target_version,
+                    note = f"eligible: {target_version}" if target_version else "newer than cooldown"
+                    summary_actions.append(
+                        PackageAction(
+                            name=app_name,
+                            installed_version=installed_version,
+                            target_version=target_version or "-",
+                            action="downgrade-available",
+                            age=installed_age,
+                            note=note + extra_note,
+                        )
                     )
 
         # 2. Check if an update is available and eligible
-        if installed_version == latest_version:
-            logger.debug("Skipping '%s': already at latest version (%s).", app_name, installed_version)
+        if installed_version == latest_version or installed_too_new:
+            logger.debug("Skipping update check for '%s'.", app_name)
             continue
 
         if is_held:
@@ -376,32 +464,40 @@ def main() -> int:
 
         latest_age = format_age(now - latest_commit_date)
         if latest_commit_date <= cutoff:
-            logger.info(
-                "[green]ELIGIBLE:[/green] %s (%s -> %s, age: %s)",
-                app_name,
-                installed_version,
-                latest_version,
-                latest_age,
-            )
             to_update.append(app_name)
+            summary_actions.append(
+                PackageAction(
+                    name=app_name,
+                    installed_version=installed_version,
+                    target_version=latest_version,
+                    action="upgrade",
+                    age=latest_age,
+                )
+            )
         else:
-            logger.info(
-                "[dim]COOLDOWN:[/dim] %s (%s -> %s, age: %s — waiting)",
-                app_name,
-                installed_version,
-                latest_version,
-                latest_age,
+            summary_actions.append(
+                PackageAction(
+                    name=app_name,
+                    installed_version=installed_version,
+                    target_version=latest_version,
+                    action="cooldown",
+                    age=latest_age,
+                )
             )
 
-    if not to_update:
-        logger.info("[green]No eligible updates available.[/green]")
-        return 0
+    print_summary_table(summary_actions, dry_run=args.dry_run)
 
     if args.dry_run:
-        logger.info("[cyan][DRY-RUN][/cyan] Would update %d package(s): %s", len(to_update), ", ".join(to_update))
         return 0
 
-    logger.info("[cyan]Updating %d eligible package(s)...[/cyan]", len(to_update))
+    for app_name, target_version in to_downgrade:
+        logger.info("Downgrading [bold]%s[/bold] to %s...", app_name, target_version)
+        res = run_command([scoop_bin, "reset", f"{app_name}@{target_version}"], check=False)
+        if res.returncode != 0:
+            logger.error("[red]Downgrade failed for '%s':[/red]\n%s", app_name, res.stderr.strip())
+        else:
+            logger.info("[green]Downgraded '%s' to %s.[/green]", app_name, target_version)
+
     for app_name in to_update:
         logger.info("Updating [bold]%s[/bold]...", app_name)
         res = run_command([scoop_bin, "update", app_name], check=False)
