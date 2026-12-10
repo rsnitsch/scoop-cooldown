@@ -156,7 +156,7 @@ def get_shallow_oldest_commit_date(git_bin: str, bucket_dir: Path) -> datetime |
 def run_command(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Run an external command and return the completed process."""
     logger.debug("Running command: %s (cwd=%s)", " ".join(cmd), cwd)
-    return subprocess.run(
+    return subprocess.run(  # noqa: S603
         cmd,
         cwd=cwd,
         capture_output=True,
