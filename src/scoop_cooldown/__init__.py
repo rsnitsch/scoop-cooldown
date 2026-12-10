@@ -7,14 +7,25 @@ import re
 import shutil
 import subprocess
 import sys
+import typing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from rich.highlighter import ReprHighlighter
 from rich.logging import RichHandler
 
 logger = logging.getLogger(__name__)
 
-DURATION_PATTERN = re.compile(r"^(\d+)([hdw])$", re.IGNORECASE)
+DURATION_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)([hdw])$", re.IGNORECASE)
+
+
+class CooldownHighlighter(ReprHighlighter):
+    """Extend Rich's ReprHighlighter to match duration tokens like '3d', '3.5d', or '12h'."""
+
+    highlights: typing.ClassVar = [
+        *ReprHighlighter.highlights,
+        r"(?P<number>(?<!\w)\d+(?:\.\d+)?[hdw]\b)",
+    ]
 
 
 def setup_logging(verbose: bool) -> None:
@@ -24,19 +35,26 @@ def setup_logging(verbose: bool) -> None:
         level=level,
         format="%(message)s",
         datefmt="[%X]",
-        handlers=[RichHandler(rich_tracebacks=True, markup=True, show_path=verbose)],
+        handlers=[
+            RichHandler(
+                rich_tracebacks=True,
+                markup=True,
+                show_path=verbose,
+                highlighter=CooldownHighlighter(),
+            )
+        ],
     )
 
 
 def parse_duration(value: str) -> timedelta:
-    """Parse a duration string like '12h', '3d', or '1w' into a timedelta."""
+    """Parse a duration string like '12h', '3d', or '1.5w' into a timedelta."""
     match = DURATION_PATTERN.match(value.strip())
     if not match:
         raise argparse.ArgumentTypeError(
             f"Invalid duration '{value}'. Expected format: <number>[h|d|w] (e.g., 12h, 3d, 1w)."
         )
 
-    amount = int(match.group(1))
+    amount = float(match.group(1))
     unit = match.group(2).lower()
 
     if unit == "h":
@@ -46,12 +64,20 @@ def parse_duration(value: str) -> timedelta:
     return timedelta(weeks=amount)
 
 
+def format_number(value: float) -> str:
+    """Format a number without '.0' when it represents an integer value."""
+    rounded = round(value, 1)
+    if rounded.is_integer():
+        return str(int(rounded))
+    return f"{rounded:.1f}"
+
+
 def format_age(delta: timedelta) -> str:
     """Format a timedelta into a compact human-readable string."""
     total_hours = delta.total_seconds() / 3600
-    if total_hours < 24:
-        return f"{total_hours:.1f}h"
-    return f"{total_hours / 24:.1f}d"
+    if round(total_hours, 1) < 24:
+        return f"{format_number(total_hours)}h"
+    return f"{format_number(total_hours / 24)}d"
 
 
 def get_scoop_root() -> Path:
