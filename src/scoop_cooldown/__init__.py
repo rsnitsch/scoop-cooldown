@@ -32,20 +32,19 @@ class PackageAction:
     name: str
     installed_version: str
     target_version: str
-    action: str  # "upgrade", "downgrade", "cooldown", "downgrade-available"
+    action: str  # "upgrade", "cooldown", "too-new"
     age: str
     note: str = ""
 
 
 @dataclass(slots=True)
 class ExecutionResult:
-    """Represents the actual outcome after attempting an upgrade or downgrade."""
+    """Represents the actual outcome after attempting an upgrade."""
 
     name: str
     previous_version: str
     target_version: str
     actual_version: str
-    operation: str  # "upgrade", "downgrade"
     status: str  # "success", "unchanged", "failed"
     detail: str = ""
 
@@ -295,43 +294,6 @@ def get_version_commit_date(git_bin: str, bucket_dir: Path, manifest_rel: Path, 
     return datetime.fromisoformat(output).astimezone(UTC)
 
 
-def find_last_eligible_version(git_bin: str, bucket_dir: Path, manifest_rel: Path, cutoff: datetime) -> str | None:
-    """Find the most recent manifest version committed at or before the cutoff timestamp."""
-    if not (bucket_dir / ".git").exists():
-        return None
-
-    result = run_command(
-        [
-            git_bin,
-            "log",
-            "-1",
-            f"--before={cutoff.isoformat()}",
-            "--format=%H",
-            "--",
-            manifest_rel.as_posix(),
-        ],
-        cwd=bucket_dir,
-        check=False,
-    )
-    commit_hash = result.stdout.strip()
-    if result.returncode != 0 or not commit_hash:
-        return None
-
-    show_result = run_command(
-        [git_bin, "show", f"{commit_hash}:{manifest_rel.as_posix()}"],
-        cwd=bucket_dir,
-        check=False,
-    )
-    if show_result.returncode != 0:
-        return None
-
-    try:
-        manifest_data = json.loads(show_result.stdout)
-        return manifest_data.get("version")
-    except json.JSONDecodeError:
-        return None
-
-
 def extract_scoop_failure_hint(stdout: str, stderr: str) -> str:
     """Extract a concise human-readable reason from Scoop's output when an action did not complete."""
     output_lines = [line.strip() for line in (stdout + "\n" + stderr).splitlines() if line.strip()]
@@ -370,8 +332,7 @@ def print_plan_table(actions: list[PackageAction], dry_run: bool) -> None:
 
     action_styles = {
         "upgrade": "[green]upgrade[/green]",
-        "downgrade": "[magenta]downgrade[/magenta]",
-        "downgrade-available": "[yellow]too new (keep)[/yellow]",
+        "too-new": "[yellow]too new[/yellow]",
         "cooldown": "[dim]skip (cooldown)[/dim]",
     }
 
@@ -405,7 +366,6 @@ def print_results_table(results: list[ExecutionResult]) -> None:
     table.add_column("Previous", style="dim")
     table.add_column("Target")
     table.add_column("Actual")
-    table.add_column("Operation")
     table.add_column("Status")
     table.add_column("Details")
 
@@ -428,7 +388,6 @@ def print_results_table(results: list[ExecutionResult]) -> None:
             res.previous_version,
             res.target_version,
             actual_cell,
-            res.operation,
             status_cell,
             detail_cell,
         )
@@ -460,17 +419,12 @@ def main() -> int:
         "--dry-run",
         "-n",
         action="store_true",
-        help="Show which packages would be updated or downgraded without making changes.",
+        help="Show which packages would be updated without making changes.",
     )
     parser.add_argument(
         "--no-refresh",
         action="store_true",
         help="Skip running 'scoop update' completely before checking package ages.",
-    )
-    parser.add_argument(
-        "--downgrade",
-        action="store_true",
-        help="Downgrade installed packages that are newer than the cooldown (requires local version).",
     )
     parser.add_argument(
         "-v",
@@ -618,9 +572,7 @@ def main() -> int:
             bucket_commit_maps[bucket_name] = future.result()
 
     # 3. Evaluate each candidate (only invoking per-file git log when actually needed)
-    def evaluate_candidate(
-        app: AppCandidate,
-    ) -> tuple[PackageAction | None, AppCandidate | None, tuple[AppCandidate, str] | None]:
+    def evaluate_candidate(app: AppCandidate) -> tuple[PackageAction | None, AppCandidate | None]:
         commit_map = bucket_commit_maps.get(app.bucket_name)
         if commit_map is None:
             logger.warning(
@@ -628,7 +580,7 @@ def main() -> int:
                 app.name,
                 app.bucket_name,
             )
-            return None, None, None
+            return None, None
 
         rel_posix = app.manifest_rel.as_posix()
         latest_commit_date = commit_map.get(rel_posix)
@@ -638,8 +590,7 @@ def main() -> int:
         if latest_commit_date is None and app.installed_version != app.latest_version:
             latest_commit_date = get_git_commit_date(git_bin, app.bucket_dir, app.manifest_rel)
 
-        # Check if installed version violates cooldown (only possible if manifest was touched after cutoff)
-        installed_too_new = False
+        # Check if installed version itself is newer than cooldown (only possible if manifest was touched after cutoff)
         if latest_commit_date is not None and latest_commit_date > cutoff:
             if app.installed_version == app.latest_version:
                 installed_date = latest_commit_date
@@ -649,82 +600,37 @@ def main() -> int:
                 )
 
             if installed_date and installed_date > cutoff:
-                target_version = find_last_eligible_version(git_bin, app.bucket_dir, app.manifest_rel, cutoff)
-                if target_version != app.installed_version:
-                    installed_too_new = True
-                    installed_age = format_age(now - installed_date)
-                    extra_note = ""
-                    if app.installed_version != app.latest_version:
-                        extra_note = f" (next: {app.latest_version} in cooldown)"
+                installed_age = format_age(now - installed_date)
+                extra_note = ""
+                if app.installed_version != app.latest_version:
+                    extra_note = f"next: {app.latest_version} in cooldown"
 
-                    if args.downgrade:
-                        if not target_version:
-                            return (
-                                PackageAction(
-                                    name=app.name,
-                                    installed_version=app.installed_version,
-                                    target_version="-",
-                                    action="downgrade-available",
-                                    age=installed_age,
-                                    note="no older version in git history" + extra_note,
-                                ),
-                                None,
-                                None,
-                            )
-                        if (app.app_dir / target_version).is_dir():
-                            return (
-                                PackageAction(
-                                    name=app.name,
-                                    installed_version=app.installed_version,
-                                    target_version=target_version,
-                                    action="downgrade",
-                                    age=installed_age,
-                                    note="local version available" + extra_note,
-                                ),
-                                None,
-                                (app, target_version),
-                            )
-                        return (
-                            PackageAction(
-                                name=app.name,
-                                installed_version=app.installed_version,
-                                target_version=target_version,
-                                action="downgrade-available",
-                                age=installed_age,
-                                note="target not installed locally" + extra_note,
-                            ),
-                            None,
-                            None,
-                        )
+                return (
+                    PackageAction(
+                        name=app.name,
+                        installed_version=app.installed_version,
+                        target_version="-",
+                        action="too-new",
+                        age=installed_age,
+                        note=extra_note,
+                    ),
+                    None,
+                )
 
-                    note = f"eligible: {target_version}" if target_version else "newer than cooldown"
-                    return (
-                        PackageAction(
-                            name=app.name,
-                            installed_version=app.installed_version,
-                            target_version=target_version or "-",
-                            action="downgrade-available",
-                            age=installed_age,
-                            note=note + extra_note,
-                        ),
-                        None,
-                        None,
-                    )
-
-        if app.installed_version == app.latest_version or installed_too_new:
+        if app.installed_version == app.latest_version:
             logger.debug("Skipping '%s': already at latest version (%s).", app.name, app.installed_version)
-            return None, None, None
+            return None, None
 
         if app.is_held:
             logger.debug("Skipping '%s': package is held.", app.name)
-            return None, None, None
+            return None, None
 
         if latest_commit_date is None:
             logger.warning(
                 "[yellow]Skipping '%s': no Git commit date found for manifest.[/yellow]",
                 app.name,
             )
-            return None, None, None
+            return None, None
 
         latest_age = format_age(now - latest_commit_date)
         if latest_commit_date <= cutoff:
@@ -737,7 +643,6 @@ def main() -> int:
                     age=latest_age,
                 ),
                 app,
-                None,
             )
 
         return (
@@ -749,21 +654,17 @@ def main() -> int:
                 age=latest_age,
             ),
             None,
-            None,
         )
 
     plan_actions: list[PackageAction] = []
     to_update: list[AppCandidate] = []
-    to_downgrade: list[tuple[AppCandidate, str]] = []
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for action, update_app, downgrade_pair in pool.map(evaluate_candidate, candidates):
+        for action, update_app in pool.map(evaluate_candidate, candidates):
             if action is not None:
                 plan_actions.append(action)
             if update_app is not None:
                 to_update.append(update_app)
-            if downgrade_pair is not None:
-                to_downgrade.append(downgrade_pair)
 
     print_plan_table(plan_actions, dry_run=args.dry_run)
 
@@ -772,59 +673,6 @@ def main() -> int:
 
     execution_results: list[ExecutionResult] = []
     had_failures = False
-
-    for app, target_version in to_downgrade:
-        logger.info("Downgrading [bold]%s[/bold] to %s...", app.name, target_version)
-        res = run_command([scoop_bin, "reset", f"{app.name}@{target_version}"], check=False)
-        actual_version = read_installed_version(app.app_dir) or app.installed_version
-
-        if res.returncode != 0:
-            had_failures = True
-            err_msg = (res.stderr.strip() or res.stdout.strip() or "unknown error").splitlines()[-1]
-            logger.error("[red]Downgrade failed for '%s':[/red]\n%s", app.name, err_msg)
-            execution_results.append(
-                ExecutionResult(
-                    name=app.name,
-                    previous_version=app.installed_version,
-                    target_version=target_version,
-                    actual_version=actual_version,
-                    operation="downgrade",
-                    status="failed",
-                    detail=err_msg,
-                )
-            )
-        elif actual_version != target_version:
-            had_failures = True
-            hint = extract_scoop_failure_hint(res.stdout, res.stderr)
-            logger.warning(
-                "[yellow]Downgrade of '%s' did not complete (still at %s): %s[/yellow]",
-                app.name,
-                actual_version,
-                hint,
-            )
-            execution_results.append(
-                ExecutionResult(
-                    name=app.name,
-                    previous_version=app.installed_version,
-                    target_version=target_version,
-                    actual_version=actual_version,
-                    operation="downgrade",
-                    status="unchanged",
-                    detail=hint,
-                )
-            )
-        else:
-            logger.info("[green]Downgraded '%s' to %s.[/green]", app.name, target_version)
-            execution_results.append(
-                ExecutionResult(
-                    name=app.name,
-                    previous_version=app.installed_version,
-                    target_version=target_version,
-                    actual_version=actual_version,
-                    operation="downgrade",
-                    status="success",
-                )
-            )
 
     for app in to_update:
         logger.info("Updating [bold]%s[/bold]...", app.name)
@@ -841,7 +689,6 @@ def main() -> int:
                     previous_version=app.installed_version,
                     target_version=app.latest_version,
                     actual_version=actual_version,
-                    operation="upgrade",
                     status="failed",
                     detail=err_msg,
                 )
@@ -861,7 +708,6 @@ def main() -> int:
                     previous_version=app.installed_version,
                     target_version=app.latest_version,
                     actual_version=actual_version,
-                    operation="upgrade",
                     status="unchanged",
                     detail=hint,
                 )
@@ -874,7 +720,6 @@ def main() -> int:
                     previous_version=app.installed_version,
                     target_version=app.latest_version,
                     actual_version=actual_version,
-                    operation="upgrade",
                     status="success",
                 )
             )

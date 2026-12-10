@@ -33,20 +33,19 @@ scoop-cooldown
 # Preview planned actions without modifying anything
 scoop-cooldown --dry-run
 
-# Enforce a 7-day cooldown and downgrade installed packages that are newer
-scoop-cooldown -c 7d --downgrade
+# Enforce a 7-day cooldown
+scoop-cooldown -c 7d
 ```
 
 ## Options
 
-| Flag                            | Default | Description                                                                          |
-| ------------------------------- | ------- | ------------------------------------------------------------------------------------ |
-| `-c`, `--cooldown <duration>`   | `3d`    | Minimum manifest age before updating (`<number>[h\|d\|w]`, e.g. `12h`, `3d`, `1w`).  |
-| `--refresh-interval <duration>` | `1h`    | Minimum time between `scoop update` runs (`0h` to always refresh).                   |
-| `--no-refresh`                  | `false` | Skip running `scoop update` before checking package ages.                            |
-| `--downgrade`                   | `false` | Reset installed packages newer than the cooldown to the last eligible local version. |
-| `-n`, `--dry-run`               | `false` | Show the execution plan without applying any updates or downgrades.                  |
-| `-v`, `--verbose`               | `false` | Enable debug logging.                                                                |
+| Flag                            | Default | Description                                                                         |
+| ------------------------------- | ------- | ----------------------------------------------------------------------------------- |
+| `-c`, `--cooldown <duration>`   | `3d`    | Minimum manifest age before updating (`<number>[h\|d\|w]`, e.g. `12h`, `3d`, `1w`). |
+| `--refresh-interval <duration>` | `1h`    | Minimum time between `scoop update` runs (`0h` to always refresh).                  |
+| `--no-refresh`                  | `false` | Skip running `scoop update` before checking package ages.                           |
+| `-n`, `--dry-run`               | `false` | Show the execution plan without applying any updates.                               |
+| `-v`, `--verbose`               | `false` | Enable debug logging.                                                               |
 
 ## Threat Model & Limitations
 
