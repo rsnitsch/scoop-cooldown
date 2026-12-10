@@ -56,6 +56,9 @@ python-version = "3.12"
 [tool.ruff]
 line-length = 120
 
+[tool.ruff.lint]
+extend-select = ["S"]
+
 [tool.uv]
 exclude-newer = "3d"
 no-build = true
