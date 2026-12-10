@@ -1,6 +1,6 @@
 [project]
 name = "scoop-cooldown"
-version = "0.2.0"
+version = "0.2.1"
 description = "scoop update with dependency cooldowns"
 license = "MIT"
 license-files = ["LICENSE"]
