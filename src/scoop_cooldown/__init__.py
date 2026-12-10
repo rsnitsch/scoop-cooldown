@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import typing
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -34,6 +35,20 @@ class PackageAction:
     action: str  # "upgrade", "downgrade", "cooldown", "downgrade-available"
     age: str
     note: str = ""
+
+
+@dataclass(slots=True)
+class AppCandidate:
+    """Pre-parsed metadata for an installed Scoop application."""
+
+    name: str
+    app_dir: Path
+    bucket_name: str
+    bucket_dir: Path
+    manifest_rel: Path
+    installed_version: str
+    latest_version: str
+    is_held: bool
 
 
 class CooldownHighlighter(ReprHighlighter):
@@ -118,6 +133,62 @@ def run_command(cmd: list[str], cwd: Path | None = None, check: bool = True) -> 
         errors="replace",
         check=check,
     )
+
+
+def should_refresh_buckets(buckets_dir: Path, refresh_interval: timedelta, now: datetime) -> bool:
+    """Check if the main bucket was fetched recently enough to skip 'scoop update'."""
+    if refresh_interval <= timedelta(0):
+        return True
+
+    fetch_head = buckets_dir / "main" / ".git" / "FETCH_HEAD"
+    if not fetch_head.is_file():
+        return True
+
+    last_fetch = datetime.fromtimestamp(fetch_head.stat().st_mtime, tz=UTC)
+    age = now - last_fetch
+    if age < refresh_interval:
+        logger.info(
+            "[dim]Skipping 'scoop update' (last refresh %s ago, interval: %s).[/dim]",
+            format_age(age),
+            format_age(refresh_interval),
+        )
+        return False
+    return True
+
+
+def build_bucket_latest_commit_map(git_bin: str, bucket_dir: Path, since: datetime) -> dict[str, datetime] | None:
+    """Map relative POSIX manifest paths to their latest commit timestamp in a single git log call."""
+    if not (bucket_dir / ".git").exists():
+        return None
+
+    result = run_command(
+        [
+            git_bin,
+            "log",
+            f"--since={since.isoformat()}",
+            "--format=COMMIT|%cI",
+            "--name-only",
+        ],
+        cwd=bucket_dir,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+
+    latest_dates: dict[str, datetime] = {}
+    current_date: datetime | None = None
+
+    for raw_line in result.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("COMMIT|"):
+            current_date = datetime.fromisoformat(line.split("|", 1)[1]).astimezone(UTC)
+        elif current_date is not None and line not in latest_dates:
+            # git log outputs newest commits first, so the first occurrence is the latest commit
+            latest_dates[line] = current_date
+
+    return latest_dates
 
 
 def find_installed_metadata_paths(current_dir: Path) -> tuple[Path, Path] | None:
@@ -269,6 +340,12 @@ def main() -> int:
         help="Minimum manifest age before updating (e.g., 12h, 3d, 1w). Default: 3d.",
     )
     parser.add_argument(
+        "--refresh-interval",
+        type=parse_duration,
+        default=parse_duration("1h"),
+        help="Minimum time between 'scoop update' runs (e.g., 30m, 1h, 0h to always refresh). Default: 1h.",
+    )
+    parser.add_argument(
         "--dry-run",
         "-n",
         action="store_true",
@@ -277,7 +354,7 @@ def main() -> int:
     parser.add_argument(
         "--no-refresh",
         action="store_true",
-        help="Skip running 'scoop update' before checking package ages.",
+        help="Skip running 'scoop update' completely before checking package ages.",
     )
     parser.add_argument(
         "--downgrade",
@@ -312,14 +389,15 @@ def main() -> int:
         logger.error("[red]Invalid Scoop directory structure at %s[/red]", scoop_root)
         return 1
 
-    if not args.no_refresh:
+    now = datetime.now(UTC)
+    if not args.no_refresh and should_refresh_buckets(buckets_dir, args.refresh_interval, now):
         logger.info("[cyan]Refreshing Scoop and buckets...[/cyan]")
         refresh_res = run_command([scoop_bin, "update"], check=False)
         if refresh_res.returncode != 0:
             logger.error("[red]Failed to run 'scoop update':[/red]\n%s", refresh_res.stderr.strip())
             return 1
+        now = datetime.now(UTC)
 
-    now = datetime.now(UTC)
     cutoff = now - args.cooldown
     logger.info(
         "Cooldown active: [bold]%s[/bold] (cutoff: %s UTC)",
@@ -327,10 +405,8 @@ def main() -> int:
         cutoff.strftime("%Y-%m-%d %H:%M"),
     )
 
-    summary_actions: list[PackageAction] = []
-    to_update: list[str] = []
-    to_downgrade: list[tuple[str, str]] = []
-
+    # 1. Collect all installed apps and their manifest metadata (fast filesystem I/O)
+    candidates: list[AppCandidate] = []
     for app_dir in sorted(apps_dir.iterdir()):
         if not app_dir.is_dir() or app_dir.name == "scoop":
             continue
@@ -378,112 +454,178 @@ def main() -> int:
 
         latest_version = bucket_manifest.get("version")
         manifest_rel = bucket_manifest_path.relative_to(bucket_dir.resolve())
-        latest_commit_date = get_git_commit_date(git_bin, bucket_dir, manifest_rel)
 
-        if latest_commit_date is None:
-            logger.warning(
-                "[yellow]Skipping '%s': bucket '%s' has no Git history for this manifest.[/yellow]",
-                app_name,
-                bucket_name,
+        candidates.append(
+            AppCandidate(
+                name=app_name,
+                app_dir=app_dir,
+                bucket_name=bucket_name,
+                bucket_dir=bucket_dir,
+                manifest_rel=manifest_rel,
+                installed_version=installed_version,
+                latest_version=latest_version,
+                is_held=is_held,
             )
-            continue
+        )
 
-        # 1. Check if the currently installed version itself violates the cooldown
-        if installed_version == latest_version:
-            installed_date = latest_commit_date
-        else:
-            installed_date = get_version_commit_date(git_bin, bucket_dir, manifest_rel, installed_version)
+    # 2. Batch-fetch recent commit timestamps per bucket in parallel (1 git call per bucket!)
+    unique_buckets = {c.bucket_name: c.bucket_dir for c in candidates}
+    since_window = cutoff - timedelta(days=1)
+    bucket_commit_maps: dict[str, dict[str, datetime] | None] = {}
 
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(unique_buckets)))) as pool:
+        futures = {
+            bucket_name: pool.submit(build_bucket_latest_commit_map, git_bin, b_dir, since_window)
+            for bucket_name, b_dir in unique_buckets.items()
+        }
+        for bucket_name, future in futures.items():
+            bucket_commit_maps[bucket_name] = future.result()
+
+    # 3. Evaluate each candidate (only invoking per-file git log when actually needed)
+    def evaluate_candidate(app: AppCandidate) -> tuple[PackageAction | None, str | None, tuple[str, str] | None]:
+        commit_map = bucket_commit_maps.get(app.bucket_name)
+        if commit_map is None:
+            logger.warning(
+                "[yellow]Skipping '%s': bucket '%s' has no Git history.[/yellow]",
+                app.name,
+                app.bucket_name,
+            )
+            return None, None, None
+
+        rel_posix = app.manifest_rel.as_posix()
+        latest_commit_date = commit_map.get(rel_posix)
+
+        # If not touched within since_window, it is guaranteed older than cutoff!
+        # Only query exact date if an update is available (so we can display accurate age).
+        if latest_commit_date is None and app.installed_version != app.latest_version:
+            latest_commit_date = get_git_commit_date(git_bin, app.bucket_dir, app.manifest_rel)
+
+        # Check if installed version violates cooldown (only possible if manifest was touched after cutoff)
         installed_too_new = False
-        if installed_date and installed_date > cutoff:
-            target_version = find_last_eligible_version(git_bin, bucket_dir, manifest_rel, cutoff)
-            # Only treat as too new if an older version actually existed before the cutoff
-            if target_version != installed_version:
-                installed_too_new = True
-                installed_age = format_age(now - installed_date)
-                extra_note = ""
-                if installed_version != latest_version:
-                    extra_note = f" (next: {latest_version} in cooldown)"
+        if latest_commit_date is not None and latest_commit_date > cutoff:
+            if app.installed_version == app.latest_version:
+                installed_date = latest_commit_date
+            else:
+                installed_date = get_version_commit_date(
+                    git_bin, app.bucket_dir, app.manifest_rel, app.installed_version
+                )
 
-                if args.downgrade:
-                    if not target_version:
-                        summary_actions.append(
-                            PackageAction(
-                                name=app_name,
-                                installed_version=installed_version,
-                                target_version="-",
-                                action="downgrade-available",
-                                age=installed_age,
-                                note="no older version in git history" + extra_note,
+            if installed_date and installed_date > cutoff:
+                target_version = find_last_eligible_version(git_bin, app.bucket_dir, app.manifest_rel, cutoff)
+                if target_version != app.installed_version:
+                    installed_too_new = True
+                    installed_age = format_age(now - installed_date)
+                    extra_note = ""
+                    if app.installed_version != app.latest_version:
+                        extra_note = f" (next: {app.latest_version} in cooldown)"
+
+                    if args.downgrade:
+                        if not target_version:
+                            return (
+                                PackageAction(
+                                    name=app.name,
+                                    installed_version=app.installed_version,
+                                    target_version="-",
+                                    action="downgrade-available",
+                                    age=installed_age,
+                                    note="no older version in git history" + extra_note,
+                                ),
+                                None,
+                                None,
                             )
-                        )
-                    elif (app_dir / target_version).is_dir():
-                        to_downgrade.append((app_name, target_version))
-                        summary_actions.append(
-                            PackageAction(
-                                name=app_name,
-                                installed_version=installed_version,
-                                target_version=target_version,
-                                action="downgrade",
-                                age=installed_age,
-                                note="local version available" + extra_note,
+                        if (app.app_dir / target_version).is_dir():
+                            return (
+                                PackageAction(
+                                    name=app.name,
+                                    installed_version=app.installed_version,
+                                    target_version=target_version,
+                                    action="downgrade",
+                                    age=installed_age,
+                                    note="local version available" + extra_note,
+                                ),
+                                None,
+                                (app.name, target_version),
                             )
-                        )
-                    else:
-                        summary_actions.append(
+                        return (
                             PackageAction(
-                                name=app_name,
-                                installed_version=installed_version,
+                                name=app.name,
+                                installed_version=app.installed_version,
                                 target_version=target_version,
                                 action="downgrade-available",
                                 age=installed_age,
                                 note="target not installed locally" + extra_note,
-                            )
+                            ),
+                            None,
+                            None,
                         )
-                else:
+
                     note = f"eligible: {target_version}" if target_version else "newer than cooldown"
-                    summary_actions.append(
+                    return (
                         PackageAction(
-                            name=app_name,
-                            installed_version=installed_version,
+                            name=app.name,
+                            installed_version=app.installed_version,
                             target_version=target_version or "-",
                             action="downgrade-available",
                             age=installed_age,
                             note=note + extra_note,
-                        )
+                        ),
+                        None,
+                        None,
                     )
 
-        # 2. Check if an update is available and eligible
-        if installed_version == latest_version or installed_too_new:
-            logger.debug("Skipping update check for '%s'.", app_name)
-            continue
+        if app.installed_version == app.latest_version or installed_too_new:
+            logger.debug("Skipping '%s': already at latest version (%s).", app.name, app.installed_version)
+            return None, None, None
 
-        if is_held:
-            logger.debug("Skipping '%s': package is held.", app_name)
-            continue
+        if app.is_held:
+            logger.debug("Skipping '%s': package is held.", app.name)
+            return None, None, None
+
+        if latest_commit_date is None:
+            logger.warning(
+                "[yellow]Skipping '%s': no Git commit date found for manifest.[/yellow]",
+                app.name,
+            )
+            return None, None, None
 
         latest_age = format_age(now - latest_commit_date)
         if latest_commit_date <= cutoff:
-            to_update.append(app_name)
-            summary_actions.append(
+            return (
                 PackageAction(
-                    name=app_name,
-                    installed_version=installed_version,
-                    target_version=latest_version,
+                    name=app.name,
+                    installed_version=app.installed_version,
+                    target_version=app.latest_version,
                     action="upgrade",
                     age=latest_age,
-                )
+                ),
+                app.name,
+                None,
             )
-        else:
-            summary_actions.append(
-                PackageAction(
-                    name=app_name,
-                    installed_version=installed_version,
-                    target_version=latest_version,
-                    action="cooldown",
-                    age=latest_age,
-                )
-            )
+
+        return (
+            PackageAction(
+                name=app.name,
+                installed_version=app.installed_version,
+                target_version=app.latest_version,
+                action="cooldown",
+                age=latest_age,
+            ),
+            None,
+            None,
+        )
+
+    summary_actions: list[PackageAction] = []
+    to_update: list[str] = []
+    to_downgrade: list[tuple[str, str]] = []
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for action, update_name, downgrade_pair in pool.map(evaluate_candidate, candidates):
+            if action is not None:
+                summary_actions.append(action)
+            if update_name is not None:
+                to_update.append(update_name)
+            if downgrade_pair is not None:
+                to_downgrade.append(downgrade_pair)
 
     print_summary_table(summary_actions, dry_run=args.dry_run)
 
