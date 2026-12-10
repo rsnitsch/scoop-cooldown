@@ -156,7 +156,7 @@ def get_shallow_oldest_commit_date(git_bin: str, bucket_dir: Path) -> datetime |
 def run_command(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Run an external command and return the completed process."""
     logger.debug("Running command: %s (cwd=%s)", " ".join(cmd), cwd)
-    return subprocess.run(
+    return subprocess.run(  # noqa: S603
         cmd,
         cwd=cwd,
         capture_output=True,
@@ -601,18 +601,15 @@ def main() -> int:
 
             if installed_date and installed_date > cutoff:
                 installed_age = format_age(now - installed_date)
-                extra_note = ""
-                if app.installed_version != app.latest_version:
-                    extra_note = f"next: {app.latest_version} in cooldown"
+                target = app.latest_version if app.installed_version != app.latest_version else "-"
 
                 return (
                     PackageAction(
                         name=app.name,
                         installed_version=app.installed_version,
-                        target_version="-",
+                        target_version=target,
                         action="too-new",
                         age=installed_age,
-                        note=extra_note,
                     ),
                     None,
                 )

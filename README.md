@@ -1,6 +1,6 @@
 # scoop-cooldown <!-- omit from toc -->
 
-[![GitHub Release](https://img.shields.io/github/v/release/rsnitsch/scoop-cooldown)](https://github.com/rsnitsch/scoop-cooldown/releases)
+[![PyPI](https://img.shields.io/pypi/v/scoop-cooldown.svg)](https://pypi.org/project/scoop-cooldown/)
 ![Status: Alpha](https://img.shields.io/badge/status-alpha-orange.svg)
 [![Python 3.12 | 3.13 | 3.14 | 3.15](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -15,13 +15,13 @@ configurable threshold, helping reduce exposure to newly published malicious or 
 Install globally via [uv](https://docs.astral.sh/uv/) (recommended so `uv` itself is not locked during self-updates):
 
 ```console
-uv tool install git+https://github.com/rsnitsch/scoop-cooldown
+uv tool install scoop-cooldown
 ```
 
-Or install from a local clone:
+Or run directly without installing:
 
 ```console
-uv tool install .
+uvx scoop-cooldown
 ```
 
 ## Usage
