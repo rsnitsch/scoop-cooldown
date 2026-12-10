@@ -7,7 +7,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import typing
 from concurrent.futures import ThreadPoolExecutor
@@ -416,31 +415,16 @@ def get_latest_eligible_version(
 
 def install_intermediate_version(
     scoop_bin: str,
-    git_bin: str,
     plan: PlannedUpgrade,
 ) -> subprocess.CompletedProcess[str]:
-    """Install a specific historical bucket manifest version (or reset if already present locally)."""
+    """Install a specific historical bucket version (or reset if already present locally)."""
     app = plan.app
     target_dir = app.app_dir / plan.target_version
     if target_dir.is_dir():
         logger.debug("Version %s for '%s' already exists locally; using 'scoop reset'.", plan.target_version, app.name)
         return run_command([scoop_bin, "reset", f"{app.name}@{plan.target_version}"], check=False)
 
-    assert plan.target_commit is not None
-    raw_manifest = get_manifest_at_commit(git_bin, app.bucket_dir, plan.target_commit, app.manifest_rel)
-    if raw_manifest is None:
-        return subprocess.CompletedProcess(
-            args=[git_bin, "show"],
-            returncode=1,
-            stdout="",
-            stderr=f"Failed to read historical manifest at commit {plan.target_commit}.",
-        )
-
-    with tempfile.TemporaryDirectory(prefix="scoop-cooldown-") as tmp_dir:
-        # Scoop derives the application name from the manifest filename
-        manifest_path = Path(tmp_dir) / f"{app.name}.json"
-        manifest_path.write_text(raw_manifest, encoding="utf-8")
-        return run_command([scoop_bin, "install", str(manifest_path)], check=False)
+    return run_command([scoop_bin, "install", f"{app.bucket_name}/{app.name}@{plan.target_version}"], check=False)
 
 
 def extract_scoop_failure_hint(stdout: str, stderr: str) -> str:
@@ -857,7 +841,7 @@ def main() -> int:
             logger.info(
                 "Updating [bold]%s[/bold] to intermediate version [bold]%s[/bold]...", app.name, plan.target_version
             )
-            res = install_intermediate_version(scoop_bin, git_bin, plan)
+            res = install_intermediate_version(scoop_bin, plan)
 
         actual_version = read_installed_version(app.app_dir) or app.installed_version
 
