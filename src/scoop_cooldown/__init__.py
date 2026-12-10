@@ -12,6 +12,8 @@ import typing
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
 from pathlib import Path
 
 from rich import box
@@ -24,6 +26,14 @@ logger = logging.getLogger(__name__)
 console = Console()
 
 DURATION_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)([hdw])$", re.IGNORECASE)
+
+
+def get_version() -> str:
+    """Return the installed package version."""
+    try:
+        return package_version("scoop-cooldown")
+    except PackageNotFoundError:
+        return "unknown"
 
 
 @dataclass(slots=True)
@@ -531,6 +541,7 @@ def print_results_table(results: list[ExecutionResult]) -> None:
 
 
 def main() -> int:
+    app_version = get_version()
     parser = argparse.ArgumentParser(
         prog="scoop-cooldown",
         description="Update Scoop packages only if their bucket manifest meets a minimum age cooldown.",
@@ -565,9 +576,15 @@ def main() -> int:
         action="store_true",
         help="Enable debug logging.",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {app_version}",
+    )
 
     args = parser.parse_args()
     setup_logging(args.verbose)
+    logger.info("scoop-cooldown [bold]%s[/bold]", app_version)
 
     scoop_bin = shutil.which("scoop")
     git_bin = shutil.which("git")
