@@ -315,23 +315,43 @@ def get_git_commit_date(git_bin: str, bucket_dir: Path, manifest_rel: Path) -> d
     return datetime.fromisoformat(output).astimezone(UTC)
 
 
-def get_version_commit_date(git_bin: str, bucket_dir: Path, manifest_rel: Path, version: str) -> datetime | None:
-    """Find the commit date when a specific version string was introduced in the manifest."""
+def get_version_commit_date(
+    git_bin: str,
+    bucket_dir: Path,
+    manifest_rel: Path,
+    version: str,
+    since: datetime,
+) -> datetime | None:
+    """Find the commit date when a specific version was introduced after 'since'."""
     if not (bucket_dir / ".git").exists():
         return None
 
-    search_term = f'"version": "{version}"'
     result = run_command(
-        [git_bin, "log", "-S", search_term, "--format=%cI", "--", manifest_rel.as_posix()],
+        [
+            git_bin,
+            "log",
+            f"--since={since.isoformat()}",
+            "-p",
+            "--format=COMMIT|%cI",
+            "--",
+            manifest_rel.as_posix(),
+        ],
         cwd=bucket_dir,
         check=False,
     )
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    if result.returncode != 0 or not lines:
+    if result.returncode != 0 or not result.stdout:
         return None
 
-    # git log -S matches both addition and removal of the version string; the oldest match introduced it
-    return datetime.fromisoformat(lines[-1]).astimezone(UTC)
+    added_pattern = re.compile(rf'^\+\s*"version":\s*"{re.escape(version)}"')
+    current_date: datetime | None = None
+
+    for line in result.stdout.splitlines():
+        if line.startswith("COMMIT|"):
+            current_date = datetime.fromisoformat(line.split("|", 1)[1]).astimezone(UTC)
+        elif current_date is not None and added_pattern.match(line):
+            return current_date
+
+    return None
 
 
 def get_manifest_at_commit(git_bin: str, bucket_dir: Path, commit_hash: str, manifest_rel: Path) -> str | None:
@@ -727,7 +747,7 @@ def main() -> int:
                 installed_date = latest_commit_date
             else:
                 installed_date = get_version_commit_date(
-                    git_bin, app.bucket_dir, app.manifest_rel, app.installed_version
+                    git_bin, app.bucket_dir, app.manifest_rel, app.installed_version, since=cutoff
                 )
 
             if installed_date and installed_date > cutoff:
