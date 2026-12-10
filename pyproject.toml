@@ -1,0 +1,45 @@
+[project]
+name = "scoop-cooldown"
+version = "0.1.0"
+description = "scoop update with dependency cooldowns"
+license = "MIT"
+license-files = ["LICENSE"]
+readme = "README.md"
+authors = [
+    { name = "Robert Nitsch", email = "mail@robertnitsch.de" }
+]
+requires-python = ">=3.12"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: System Administrators",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: 3 :: Only",
+]
+dependencies = [
+    "rich>=15.0.0",
+]
+
+[project.scripts]
+scoop-cooldown = "scoop_cooldown:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pyrefly]
+preset = "default"
+python-version = "3.12"
+
+[tool.ruff]
+line-length = 120
+
+[tool.uv]
+exclude-newer = "3d"
+no-build = true
+prerelease = "disallow"
