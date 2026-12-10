@@ -121,6 +121,26 @@ def get_scoop_root() -> Path:
     return Path.home() / "scoop"
 
 
+def get_shallow_oldest_commit_date(git_bin: str, bucket_dir: Path) -> datetime | None:
+    """Return the oldest commit timestamp if the repository is a shallow clone, else None."""
+    if not (bucket_dir / ".git" / "shallow").is_file():
+        return None
+
+    result = run_command(
+        [git_bin, "log", "--max-parents=0", "--format=%cI"],
+        cwd=bucket_dir,
+        check=False,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+
+    # A shallow repo can theoretically have multiple boundary commits; pick the oldest
+    dates = [
+        datetime.fromisoformat(line.strip()).astimezone(UTC) for line in result.stdout.splitlines() if line.strip()
+    ]
+    return min(dates) if dates else None
+
+
 def run_command(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Run an external command and return the completed process."""
     logger.debug("Running command: %s (cwd=%s)", " ".join(cmd), cwd)
@@ -473,6 +493,31 @@ def main() -> int:
     unique_buckets = {c.bucket_name: c.bucket_dir for c in candidates}
     since_window = cutoff - timedelta(days=1)
     bucket_commit_maps: dict[str, dict[str, datetime] | None] = {}
+
+    # Check if the Git bucket histories are deep enough to safely apply the cooldown duration.
+    for bucket_name, b_dir in unique_buckets.items():
+        oldest_date = get_shallow_oldest_commit_date(git_bin, b_dir)
+        if oldest_date is None:
+            logger.debug("Bucket '%s': full clone (unbounded Git history).", bucket_name)
+            continue
+
+        available_span = format_age(now - oldest_date)
+        logger.debug(
+            "Bucket '%s': shallow clone, oldest commit at %s UTC (%s ago).",
+            bucket_name,
+            oldest_date.strftime("%Y-%m-%d %H:%M"),
+            available_span,
+        )
+
+        if oldest_date > cutoff:
+            logger.error(
+                "[red]Bucket '%s' is a shallow clone whose Git history only goes back %s "
+                "(requested cooldown: %s). Use a smaller --cooldown or unshallow the bucket.[/red]",
+                bucket_name,
+                available_span,
+                format_age(args.cooldown),
+            )
+            return 1
 
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(unique_buckets)))) as pool:
         futures = {
