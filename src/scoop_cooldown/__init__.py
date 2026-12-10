@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import typing
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -63,12 +64,21 @@ class AppCandidate:
     is_held: bool
 
 
+@dataclass(slots=True)
+class PlannedUpgrade:
+    """Represents a concrete upgrade to execute (latest bucket HEAD or an intermediate commit)."""
+
+    app: AppCandidate
+    target_version: str
+    target_commit: str | None = None
+
+
 class CooldownHighlighter(ReprHighlighter):
     """Extend Rich's ReprHighlighter to match duration tokens like '3d', '3.5d', or '12h'."""
 
     highlights: typing.ClassVar = [
         *ReprHighlighter.highlights,
-        r"(?P<number>(?<!\w)\d+(?:\.\d+)?[hdw]\b)",
+        r"(?P<number>(?<!\w)\d+(?:\.\d+)?[hdws]\b)",
     ]
 
 
@@ -156,7 +166,8 @@ def get_shallow_oldest_commit_date(git_bin: str, bucket_dir: Path) -> datetime |
 def run_command(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Run an external command and return the completed process."""
     logger.debug("Running command: %s (cwd=%s)", " ".join(cmd), cwd)
-    return subprocess.run(  # noqa: S603
+    time_start = time.time()
+    result = subprocess.run(  # noqa: S603
         cmd,
         cwd=cwd,
         capture_output=True,
@@ -165,6 +176,9 @@ def run_command(cmd: list[str], cwd: Path | None = None, check: bool = True) -> 
         errors="replace",
         check=check,
     )
+    duration = time.time() - time_start
+    logger.debug("Command finished after %.1fs: %s (cwd=%s)", duration, " ".join(cmd), cwd)
+    return result
 
 
 def should_refresh_buckets(buckets_dir: Path, refresh_interval: timedelta, now: datetime) -> bool:
@@ -242,9 +256,33 @@ def read_installed_version(app_dir: Path) -> str | None:
         return None
     try:
         manifest = json.loads(metadata_paths[1].read_text(encoding="utf-8"))
-        return manifest.get("version")
+        version = manifest.get("version")
+        return version if isinstance(version, str) else None
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def restore_bucket_binding(app_dir: Path, bucket_name: str) -> bool:
+    """Restore the 'bucket' field in Scoop's install metadata after installing from a local manifest."""
+    metadata_paths = find_installed_metadata_paths(app_dir / "current")
+    if metadata_paths is None:
+        logger.warning("[yellow]Could not restore bucket binding for '%s': metadata not found.[/yellow]", app_dir.name)
+        return False
+
+    install_path = metadata_paths[0]
+    try:
+        install_info = json.loads(install_path.read_text(encoding="utf-8"))
+        if not isinstance(install_info, dict):
+            return False
+        install_info.pop("url", None)
+        install_info["bucket"] = bucket_name
+        install_path.write_text(json.dumps(install_info, indent=4) + "\n", encoding="utf-8")
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("[yellow]Failed to restore bucket binding in %s: %s[/yellow]", install_path, exc)
+        return False
+
+    logger.debug("Restored bucket binding '%s' in %s.", bucket_name, install_path)
+    return True
 
 
 def find_manifest_path(bucket_dir: Path, app_name: str) -> Path | None:
@@ -276,22 +314,117 @@ def get_git_commit_date(git_bin: str, bucket_dir: Path, manifest_rel: Path) -> d
     return datetime.fromisoformat(output).astimezone(UTC)
 
 
-def get_version_commit_date(git_bin: str, bucket_dir: Path, manifest_rel: Path, version: str) -> datetime | None:
-    """Find the commit date when a specific version string was introduced in the manifest."""
+def get_version_commit_date(
+    git_bin: str,
+    bucket_dir: Path,
+    manifest_rel: Path,
+    version: str,
+    since: datetime,
+) -> datetime | None:
+    """Find the commit date when a specific version was introduced after 'since'."""
     if not (bucket_dir / ".git").exists():
         return None
 
-    search_term = f'"version": "{version}"'
     result = run_command(
-        [git_bin, "log", "-1", "-S", search_term, "--format=%cI", "--", manifest_rel.as_posix()],
+        [
+            git_bin,
+            "log",
+            f"--since={since.isoformat()}",
+            "-p",
+            "--format=COMMIT|%cI",
+            "--",
+            manifest_rel.as_posix(),
+        ],
+        cwd=bucket_dir,
+        check=False,
+    )
+    if result.returncode != 0 or not result.stdout:
+        return None
+
+    added_pattern = re.compile(rf'^\+\s*"version":\s*"{re.escape(version)}"')
+    current_date: datetime | None = None
+
+    for line in result.stdout.splitlines():
+        if line.startswith("COMMIT|"):
+            current_date = datetime.fromisoformat(line.split("|", 1)[1]).astimezone(UTC)
+        elif current_date is not None and added_pattern.match(line):
+            return current_date
+
+    return None
+
+
+def get_manifest_at_commit(git_bin: str, bucket_dir: Path, commit_hash: str, manifest_rel: Path) -> str | None:
+    """Read the raw manifest JSON content from a specific Git commit."""
+    result = run_command(
+        [git_bin, "show", f"{commit_hash}:{manifest_rel.as_posix()}"],
+        cwd=bucket_dir,
+        check=False,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    return result.stdout
+
+
+def get_latest_eligible_version(
+    git_bin: str,
+    bucket_dir: Path,
+    manifest_rel: Path,
+    cutoff: datetime,
+) -> tuple[str, str, datetime] | None:
+    """Find the newest manifest commit at or before cutoff, returning (version, commit_hash, commit_date)."""
+    if not (bucket_dir / ".git").exists():
+        return None
+
+    result = run_command(
+        [
+            git_bin,
+            "log",
+            "-1",
+            f"--before={cutoff.isoformat()}",
+            "--format=%H|%cI",
+            "--",
+            manifest_rel.as_posix(),
+        ],
         cwd=bucket_dir,
         check=False,
     )
     output = result.stdout.strip()
-    if result.returncode != 0 or not output:
+    if result.returncode != 0 or "|" not in output:
         return None
 
-    return datetime.fromisoformat(output).astimezone(UTC)
+    commit_hash, date_str = output.split("|", 1)
+    commit_date = datetime.fromisoformat(date_str).astimezone(UTC)
+    if commit_date > cutoff:
+        return None
+
+    raw_manifest = get_manifest_at_commit(git_bin, bucket_dir, commit_hash, manifest_rel)
+    if raw_manifest is None:
+        return None
+
+    try:
+        manifest = json.loads(raw_manifest)
+    except json.JSONDecodeError:
+        return None
+
+    version = manifest.get("version")
+    if not isinstance(version, str) or not version:
+        return None
+
+    return version, commit_hash, commit_date
+
+
+def install_intermediate_version(
+    scoop_bin: str,
+    plan: PlannedUpgrade,
+) -> subprocess.CompletedProcess[str]:
+    """Install a specific historical bucket version (or reset if already present locally)."""
+    app = plan.app
+    target_dir = app.app_dir / plan.target_version
+    if target_dir.is_dir():
+        logger.debug("Version %s for '%s' already exists locally; using 'scoop reset'.", plan.target_version, app.name)
+        return run_command([scoop_bin, "reset", f"{app.name}@{plan.target_version}"], check=False)
+
+    return run_command([scoop_bin, "install", f"{app.bucket_name}/{app.name}@{plan.target_version}"], check=False)
 
 
 def extract_scoop_failure_hint(stdout: str, stderr: str) -> str:
@@ -572,7 +705,7 @@ def main() -> int:
             bucket_commit_maps[bucket_name] = future.result()
 
     # 3. Evaluate each candidate (only invoking per-file git log when actually needed)
-    def evaluate_candidate(app: AppCandidate) -> tuple[PackageAction | None, AppCandidate | None]:
+    def evaluate_candidate(app: AppCandidate) -> tuple[PackageAction | None, PlannedUpgrade | None]:
         commit_map = bucket_commit_maps.get(app.bucket_name)
         if commit_map is None:
             logger.warning(
@@ -590,13 +723,15 @@ def main() -> int:
         if latest_commit_date is None and app.installed_version != app.latest_version:
             latest_commit_date = get_git_commit_date(git_bin, app.bucket_dir, app.manifest_rel)
 
+        installed_date: datetime | None = None
+
         # Check if installed version itself is newer than cooldown (only possible if manifest was touched after cutoff)
         if latest_commit_date is not None and latest_commit_date > cutoff:
             if app.installed_version == app.latest_version:
                 installed_date = latest_commit_date
             else:
                 installed_date = get_version_commit_date(
-                    git_bin, app.bucket_dir, app.manifest_rel, app.installed_version
+                    git_bin, app.bucket_dir, app.manifest_rel, app.installed_version, since=cutoff
                 )
 
             if installed_date and installed_date > cutoff:
@@ -639,8 +774,34 @@ def main() -> int:
                     action="upgrade",
                     age=latest_age,
                 ),
-                app,
+                PlannedUpgrade(app=app, target_version=app.latest_version),
             )
+
+        # Latest version is still in cooldown; check if an intermediate version before cutoff is eligible
+        eligible = get_latest_eligible_version(git_bin, app.bucket_dir, app.manifest_rel, cutoff)
+        if eligible is not None:
+            eligible_version, eligible_commit, eligible_date = eligible
+            is_newer_than_installed = installed_date is None or eligible_date > installed_date
+            if (
+                eligible_version != app.installed_version
+                and eligible_version != app.latest_version
+                and is_newer_than_installed
+            ):
+                return (
+                    PackageAction(
+                        name=app.name,
+                        installed_version=app.installed_version,
+                        target_version=eligible_version,
+                        action="upgrade",
+                        age=format_age(now - eligible_date),
+                        note=f"latest: {app.latest_version} in cooldown",
+                    ),
+                    PlannedUpgrade(
+                        app=app,
+                        target_version=eligible_version,
+                        target_commit=eligible_commit,
+                    ),
+                )
 
         return (
             PackageAction(
@@ -654,14 +815,14 @@ def main() -> int:
         )
 
     plan_actions: list[PackageAction] = []
-    to_update: list[AppCandidate] = []
+    to_update: list[PlannedUpgrade] = []
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for action, update_app in pool.map(evaluate_candidate, candidates):
+        for action, planned_upgrade in pool.map(evaluate_candidate, candidates):
             if action is not None:
                 plan_actions.append(action)
-            if update_app is not None:
-                to_update.append(update_app)
+            if planned_upgrade is not None:
+                to_update.append(planned_upgrade)
 
     print_plan_table(plan_actions, dry_run=args.dry_run)
 
@@ -671,9 +832,17 @@ def main() -> int:
     execution_results: list[ExecutionResult] = []
     had_failures = False
 
-    for app in to_update:
-        logger.info("Updating [bold]%s[/bold]...", app.name)
-        res = run_command([scoop_bin, "update", app.name], check=False)
+    for plan in to_update:
+        app = plan.app
+        if plan.target_commit is None:
+            logger.info("Updating [bold]%s[/bold]...", app.name)
+            res = run_command([scoop_bin, "update", app.name], check=False)
+        else:
+            logger.info(
+                "Updating [bold]%s[/bold] to intermediate version [bold]%s[/bold]...", app.name, plan.target_version
+            )
+            res = install_intermediate_version(scoop_bin, plan)
+
         actual_version = read_installed_version(app.app_dir) or app.installed_version
 
         if res.returncode != 0:
@@ -684,13 +853,13 @@ def main() -> int:
                 ExecutionResult(
                     name=app.name,
                     previous_version=app.installed_version,
-                    target_version=app.latest_version,
+                    target_version=plan.target_version,
                     actual_version=actual_version,
                     status="failed",
                     detail=err_msg,
                 )
             )
-        elif actual_version != app.latest_version:
+        elif actual_version != plan.target_version:
             had_failures = True
             hint = extract_scoop_failure_hint(res.stdout, res.stderr)
             logger.warning(
@@ -703,19 +872,21 @@ def main() -> int:
                 ExecutionResult(
                     name=app.name,
                     previous_version=app.installed_version,
-                    target_version=app.latest_version,
+                    target_version=plan.target_version,
                     actual_version=actual_version,
                     status="unchanged",
                     detail=hint,
                 )
             )
         else:
+            if plan.target_commit is not None:
+                restore_bucket_binding(app.app_dir, app.bucket_name)
             logger.info("[green]Updated '%s' successfully.[/green]", app.name)
             execution_results.append(
                 ExecutionResult(
                     name=app.name,
                     previous_version=app.installed_version,
-                    target_version=app.latest_version,
+                    target_version=plan.target_version,
                     actual_version=actual_version,
                     status="success",
                 )

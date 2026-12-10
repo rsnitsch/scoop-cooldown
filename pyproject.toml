@@ -1,6 +1,6 @@
 [project]
 name = "scoop-cooldown"
-version = "0.1.1"
+version = "0.2.0"
 description = "scoop update with dependency cooldowns"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -55,6 +55,9 @@ python-version = "3.12"
 
 [tool.ruff]
 line-length = 120
+
+[tool.ruff.lint]
+extend-select = ["S"]
 
 [tool.uv]
 exclude-newer = "3d"
