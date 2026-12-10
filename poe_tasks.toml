@@ -1,0 +1,30 @@
+[tool.poe.tasks.lint]
+sequence = [
+    {"cmd" = "pyrefly check"},
+    {"cmd" = "ruff check"}
+]
+ignore_fail = "return_non_zero"
+help = "Run pyrefly and ruff checks"
+
+[tool.poe.tasks.mdformat]
+cmd = "uvx --with mdformat-gfm --with mdformat-dollarmath mdformat --wrap 120 README.md"
+
+[tool.poe.tasks.release-start]
+sequence = [
+    {ref = "lint"},
+    {cmd = "git flow release start $version"},
+    {cmd = "uv version $version"},
+]
+help = "Start a git flow release"
+args = [
+    { name = "version", positional = true, required = true }
+]
+
+[tool.poe.tasks.release-finish]
+sequence = [
+    {cmd = "git flow release finish --no-ff $version"}
+]
+help = "Finish a git flow release"
+args = [
+    { name = "version", positional = true, required = true }
+]
