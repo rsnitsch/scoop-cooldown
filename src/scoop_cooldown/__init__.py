@@ -644,7 +644,27 @@ def main() -> int:
         logger.info("Updating [bold]%s[/bold]...", app_name)
         res = run_command([scoop_bin, "update", app_name], check=False)
         if res.returncode != 0:
-            logger.error("[red]Failed to update '%s':[/red]\n%s", app_name, res.stderr.strip())
+            logger.error("[red]Failed to update '%s':[/red]\n%s", app_name, res.stderr.strip() or res.stdout.strip())
+            continue
+
+        # Verify that Scoop actually switched current/ to the new version (catches Windows file-in-use locks)
+        post_paths = find_installed_metadata_paths(apps_dir / app_name / "current")
+        post_version = None
+        if post_paths is not None:
+            try:
+                post_version = json.loads(post_paths[1].read_text(encoding="utf-8")).get("version")
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        expected_version = next((a.target_version for a in summary_actions if a.name == app_name), None)
+        if expected_version and post_version != expected_version:
+            logger.warning(
+                "[yellow]Update of '%s' did not complete (still at %s — binary likely in use).[/yellow]",
+                app_name,
+                post_version or "unknown",
+            )
+            if res.stdout.strip():
+                logger.debug("Scoop output:\n%s", res.stdout.strip())
         else:
             logger.info("[green]Updated '%s' successfully.[/green]", app_name)
 
