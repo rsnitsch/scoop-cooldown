@@ -317,15 +317,16 @@ def get_version_commit_date(git_bin: str, bucket_dir: Path, manifest_rel: Path, 
 
     search_term = f'"version": "{version}"'
     result = run_command(
-        [git_bin, "log", "-1", "-S", search_term, "--format=%cI", "--", manifest_rel.as_posix()],
+        [git_bin, "log", "-S", search_term, "--format=%cI", "--", manifest_rel.as_posix()],
         cwd=bucket_dir,
         check=False,
     )
-    output = result.stdout.strip()
-    if result.returncode != 0 or not output:
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if result.returncode != 0 or not lines:
         return None
 
-    return datetime.fromisoformat(output).astimezone(UTC)
+    # git log -S matches both addition and removal of the version string; the oldest match introduced it
+    return datetime.fromisoformat(lines[-1]).astimezone(UTC)
 
 
 def get_manifest_at_commit(git_bin: str, bucket_dir: Path, commit_hash: str, manifest_rel: Path) -> str | None:
