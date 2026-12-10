@@ -65,3 +65,7 @@ prerelease = "disallow"
 audit = [
     "pip-audit>=2.10.1",
 ]
+dev = [
+    "pyrefly>=1.5.2",
+    "ruff>=0.17.6",
+]
