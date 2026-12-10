@@ -43,3 +43,8 @@ line-length = 120
 exclude-newer = "3d"
 no-build = true
 prerelease = "disallow"
+
+[dependency-groups]
+audit = [
+    "pip-audit>=2.10.1",
+]
