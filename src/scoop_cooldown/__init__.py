@@ -601,18 +601,15 @@ def main() -> int:
 
             if installed_date and installed_date > cutoff:
                 installed_age = format_age(now - installed_date)
-                extra_note = ""
-                if app.installed_version != app.latest_version:
-                    extra_note = f"next: {app.latest_version} in cooldown"
+                target = app.latest_version if app.installed_version != app.latest_version else "-"
 
                 return (
                     PackageAction(
                         name=app.name,
                         installed_version=app.installed_version,
-                        target_version="-",
+                        target_version=target,
                         action="too-new",
                         age=installed_age,
-                        note=extra_note,
                     ),
                     None,
                 )
