@@ -102,15 +102,28 @@ def run_command(cmd: list[str], cwd: Path | None = None, check: bool = True) -> 
     )
 
 
+def find_installed_metadata_paths(current_dir: Path) -> tuple[Path, Path] | None:
+    """Locate Scoop's install and manifest JSON files (supports both legacy and modern filenames)."""
+    pairs = [
+        (current_dir / "scoop-install.json", current_dir / "scoop-manifest.json"),
+        (current_dir / "install.json", current_dir / "manifest.json"),
+    ]
+    for install_path, manifest_path in pairs:
+        if install_path.is_file() and manifest_path.is_file():
+            return install_path, manifest_path
+    return None
+
+
 def find_manifest_path(bucket_dir: Path, app_name: str) -> Path | None:
-    """Locate the manifest JSON file inside a Scoop bucket."""
+    """Locate the manifest JSON file inside a Scoop bucket with its exact on-disk casing."""
     candidates = [
         bucket_dir / "bucket" / f"{app_name}.json",
         bucket_dir / f"{app_name}.json",
     ]
     for path in candidates:
         if path.is_file():
-            return path
+            # Resolve to get exact filename casing on case-insensitive filesystems (required by git)
+            return path.resolve()
     return None
 
 
@@ -136,7 +149,6 @@ def get_version_commit_date(git_bin: str, bucket_dir: Path, manifest_rel: Path, 
     if not (bucket_dir / ".git").exists():
         return None
 
-    # Search git history for the commit that added/changed the version string
     search_term = f'"version": "{version}"'
     result = run_command(
         [git_bin, "log", "-1", "-S", search_term, "--format=%cI", "--", manifest_rel.as_posix()],
@@ -266,12 +278,17 @@ def main() -> int:
 
         app_name = app_dir.name
         current_dir = app_dir / "current"
-        install_json_path = current_dir / "install.json"
-        installed_manifest_path = current_dir / "manifest.json"
+        metadata_paths = find_installed_metadata_paths(current_dir)
 
-        if not install_json_path.is_file() or not installed_manifest_path.is_file():
-            logger.debug("Skipping '%s': missing install.json or manifest.json.", app_name)
+        if metadata_paths is None:
+            logger.warning(
+                "[yellow]Skipping '%s': missing install/manifest metadata in %s.[/yellow]",
+                app_name,
+                current_dir,
+            )
             continue
+
+        install_json_path, installed_manifest_path = metadata_paths
 
         try:
             install_info = json.loads(install_json_path.read_text(encoding="utf-8"))
@@ -291,7 +308,7 @@ def main() -> int:
         bucket_dir = buckets_dir / bucket_name
         bucket_manifest_path = find_manifest_path(bucket_dir, app_name)
         if not bucket_manifest_path:
-            logger.debug("Skipping '%s': manifest not found in bucket '%s'.", app_name, bucket_name)
+            logger.warning("[yellow]Skipping '%s': manifest not found in bucket '%s'.[/yellow]", app_name, bucket_name)
             continue
 
         try:
@@ -301,7 +318,7 @@ def main() -> int:
             continue
 
         latest_version = bucket_manifest.get("version")
-        manifest_rel = bucket_manifest_path.relative_to(bucket_dir)
+        manifest_rel = bucket_manifest_path.relative_to(bucket_dir.resolve())
         latest_commit_date = get_git_commit_date(git_bin, bucket_dir, manifest_rel)
 
         if latest_commit_date is None:
@@ -350,6 +367,7 @@ def main() -> int:
 
         # 2. Check if an update is available and eligible
         if installed_version == latest_version:
+            logger.debug("Skipping '%s': already at latest version (%s).", app_name, installed_version)
             continue
 
         if is_held:
