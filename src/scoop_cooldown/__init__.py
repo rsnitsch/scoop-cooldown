@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import typing
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -78,7 +79,7 @@ class CooldownHighlighter(ReprHighlighter):
 
     highlights: typing.ClassVar = [
         *ReprHighlighter.highlights,
-        r"(?P<number>(?<!\w)\d+(?:\.\d+)?[hdw]\b)",
+        r"(?P<number>(?<!\w)\d+(?:\.\d+)?[hdws]\b)",
     ]
 
 
@@ -166,7 +167,8 @@ def get_shallow_oldest_commit_date(git_bin: str, bucket_dir: Path) -> datetime |
 def run_command(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Run an external command and return the completed process."""
     logger.debug("Running command: %s (cwd=%s)", " ".join(cmd), cwd)
-    return subprocess.run(  # noqa: S603
+    time_start = time.time()
+    result = subprocess.run(  # noqa: S603
         cmd,
         cwd=cwd,
         capture_output=True,
@@ -175,6 +177,9 @@ def run_command(cmd: list[str], cwd: Path | None = None, check: bool = True) -> 
         errors="replace",
         check=check,
     )
+    duration = time.time() - time_start
+    logger.debug("Command finished after %.1fs: %s (cwd=%s)", duration, " ".join(cmd), cwd)
+    return result
 
 
 def should_refresh_buckets(buckets_dir: Path, refresh_interval: timedelta, now: datetime) -> bool:
