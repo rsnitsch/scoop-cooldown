@@ -744,12 +744,9 @@ def main() -> int:
 
         # Check if installed version itself is newer than cooldown (only possible if manifest was touched after cutoff)
         if latest_commit_date is not None and latest_commit_date > cutoff:
-            if app.installed_version == app.latest_version:
-                installed_date = latest_commit_date
-            else:
-                installed_date = get_version_commit_date(
-                    git_bin, app.bucket_dir, app.manifest_rel, app.installed_version, since=cutoff
-                )
+            installed_date = get_version_commit_date(
+                git_bin, app.bucket_dir, app.manifest_rel, app.installed_version, since=cutoff
+            )
 
             if installed_date and installed_date > cutoff:
                 installed_age = format_age(now - installed_date)
