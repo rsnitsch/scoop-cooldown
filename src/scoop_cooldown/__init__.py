@@ -798,6 +798,13 @@ def main() -> int:
         eligible = get_latest_eligible_version(git_bin, app.bucket_dir, app.manifest_rel, cutoff)
         if eligible is not None:
             eligible_version, eligible_commit, eligible_date = eligible
+            logger.debug(
+                "Candidate '%s': latest pre-cutoff version is %s (commit %s, %s ago).",
+                app.name,
+                eligible_version,
+                eligible_commit[:8],
+                format_age(now - eligible_date),
+            )
             is_newer_than_installed = installed_date is None or eligible_date > installed_date
             if (
                 eligible_version != app.installed_version
